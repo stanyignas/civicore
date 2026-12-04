@@ -23,7 +23,7 @@ export async function syncGoogleSession(token: string|null) {
   } : {method:'DELETE'});
   if (!response.ok) throw new Error((await readJson(response)).error || 'Unable to update your sign-in.');
 }
-export const saveProfile = (name:string,invite:string) => json<Profile>('/api/profile',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,invite})});
+export const saveProfile = (name:string,invite:string,contributorVisibility?: 'anonymous' | 'named') => json<Profile>('/api/profile',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,invite,contributorVisibility})});
 export const getStaffCases = (filter:string,before?:string) => json<{cases:StaffCase[];next:string|null}>(`/api/staff/reports?${new URLSearchParams({filter,...(before ? {before} : {})})}`);
 export const getCases = () => json<CivicCase[]>('/api/reports');
 export const getTenderRecords = () => json<Tender[]>('/api/tender-projects');

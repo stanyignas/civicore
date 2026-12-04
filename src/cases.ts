@@ -19,7 +19,13 @@ export type CivicCase = Draft & {
   department: string; status: Status; timeline: Event[]; confirmations: number;
   escalated: boolean; repairPhoto?: string; reopened: number;
 };
+export type DepartmentWork = {
+  stage: 'New' | 'In progress' | 'For review';
+  messages: {by: 'Staff' | 'Department'; text: string; date: string}[];
+  photo?: string;
+};
 export type StaffCase = CivicCase & {
+  departmentWork?: DepartmentWork;
   duplicateCount: number;
   priorityOverride?: PriorityLevel;
   reviewOutcome?: ReviewOutcome;

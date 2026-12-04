@@ -6,7 +6,7 @@ import { googleSessionCookie, readGoogleSession, verifyGoogleToken } from './goo
 
 type Statement = {bind: (...values: (string|number|ArrayBuffer)[]) => Statement; first: <T>() => Promise<T|null>; all: <T>() => Promise<{results:T[]}>; run: () => Promise<{meta:{changes:number}}>};
 type Bucket = {put: (key:string, body:ArrayBuffer, options:object) => Promise<unknown>; get: (key:string) => Promise<null|{body:ReadableStream}>; head: (key:string) => Promise<unknown|null>};
-type Env = { DB: {prepare: (sql:string)=>Statement}; BUCKET?: Bucket; ASSETS: {fetch:(request:Request)=>Promise<Response>}; LOCAL_DEV?: string; PUBLIC_ORIGIN?: string; STAFF_INVITE_CODE?: string; DEMO_STAFF_OWNER_EMAIL?: string };
+type Env = { DB: {prepare: (sql:string)=>Statement}; BUCKET?: Bucket; ASSETS: {fetch:(request:Request)=>Promise<Response>}; LOCAL_DEV?: string; PUBLIC_ORIGIN?: string; STAFF_INVITE_CODE?: string; DEMO_STAFF_OWNER_EMAIL?: string; DEMO_BADGE_EMAILS?: string };
 type Row = { owner:string; id:string; created_at:string; version:number; document:string };
 let wards: Promise<Wards> | undefined;
 const maxPhoto = 950000;
@@ -18,7 +18,7 @@ const now = () => new Date().toISOString();
 const bounded = (value: unknown, max: number): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
 type StoredCase = Omit<StaffCase,'duplicateCount'>;
 const fromRow = (row: Row): StoredCase => ({...JSON.parse(row.document),id:row.id,createdAt:row.created_at,version:row.version});
-function residentCase({priorityOverride,reviewOutcome,followUp,...issue}: StoredCase): CivicCase { return issue; }
+function residentCase({priorityOverride,reviewOutcome,followUp,departmentWork,...issue}: StoredCase): CivicCase { return issue; }
 async function hasPhoto(url: unknown, owner: string, env: Env) {
   if (typeof url !== 'string' || !photoPath.test(url)) return false;
   const key = `${owner}/${url.slice('/api/photos/'.length)}`;
@@ -97,6 +97,7 @@ function transition(issue: StoredCase, action: Action): string | undefined {
       return `Details added: ${action.value.trim()}`;
     case 'route':
       if (issue.status === 'Resolved' || !departments.includes(action.value)) return;
+      if (issue.department !== action.value) delete issue.departmentWork;
       issue.department = action.value;
       return `Suggested team changed to ${action.value}`;
     case 'escalate':
@@ -123,6 +124,40 @@ async function sameCode(left: string, right: string) {
   let difference = 0;
   for (let i = 0; i < a.length; i++) difference |= a[i] ^ b[i];
   return difference === 0;
+}
+
+async function publicProgress(env: Env) {
+  const {results: departments} = await env.DB.prepare(`
+    SELECT json_extract(document,'$.department') AS name,
+      COUNT(*) AS total,
+      SUM(json_extract(document,'$.status') = 'Resolved') AS resolved,
+      MIN(CASE WHEN json_extract(document,'$.status') <> 'Resolved' THEN created_at END) AS oldestOpen
+    FROM reports
+    WHERE COALESCE(json_extract(document,'$.reviewOutcome'),'') <> 'Potentially misleading'
+    GROUP BY name
+  `).all<{name:string; total:number; resolved:number; oldestOpen:string|null}>();
+  const {results: backlog} = await env.DB.prepare(`
+    SELECT json_extract(document,'$.department') AS department,
+      json_extract(document,'$.category') AS category,
+      COUNT(*) AS count, MIN(created_at) AS oldest
+    FROM reports
+    WHERE json_extract(document,'$.status') <> 'Resolved'
+      AND COALESCE(json_extract(document,'$.reviewOutcome'),'') <> 'Potentially misleading'
+    GROUP BY department, category
+    ORDER BY oldest
+  `).all<{department:string; category:string; count:number; oldest:string}>();
+  const {results: contributors} = await env.DB.prepare(`
+    SELECT CASE WHEN p.contributor_visibility = 'named' THEN p.name END AS name,
+      COUNT(*) AS submitted,
+      SUM(json_extract(document,'$.status') = 'Resolved'
+        AND COALESCE(json_extract(document,'$.reviewOutcome'),'') <> 'Potentially misleading') AS verified
+    FROM reports r LEFT JOIN profiles p ON p.id = r.owner
+    GROUP BY r.owner, p.contributor_visibility, p.name
+    HAVING verified >= 2
+    ORDER BY verified DESC, submitted DESC
+    LIMIT 10
+  `).all<{name:string|null; submitted:number; verified:number}>();
+  return response({departments,backlog,contributors});
 }
 
 async function api(request: Request, env: Env, path: string) {
@@ -155,14 +190,85 @@ async function api(request: Request, env: Env, path: string) {
   const owner = google ? account?.owner : nativeOwner ?? (env.LOCAL_DEV === '1' && !env.PUBLIC_ORIGIN ? 'local-preview' : '');
   if (!owner) return bad('Sign in to use CIVICORE.',401);
   const email = google?.email ?? nativeEmail;
-  const profile = await env.DB.prepare('SELECT name,email,role FROM profiles WHERE id=?').bind(owner).first<Profile>();
+  const profile = await env.DB.prepare('SELECT name,email,role,contributor_visibility AS contributorVisibility FROM profiles WHERE id=?').bind(owner).first<Profile>();
   const staff = profile?.role === 'staff';
-  if (path === '/api/profile' && request.method === 'GET') return response({profile,email});
+  const demoBadges = Boolean(google && env.DEMO_BADGE_EMAILS?.split(',').includes(google.email.toLowerCase()));
+  const membership = google && !staff ? await env.DB.prepare('SELECT department FROM department_members WHERE email=?')
+    .bind(google.email.toLowerCase()).first<{department:string}>() : null;
+
+  if (path === '/api/department-members' && request.method === 'POST') {
+    if (!staff) return bad('Staff access required.',403);
+    const body = await parse(request);
+    if (typeof body.email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email) || body.email.length > 254 ||
+        typeof body.department !== 'string' || (body.department !== '' && !departments.includes(body.department))) return bad('Enter a Google email and select a department.');
+    const member = body.email.toLowerCase();
+    if (body.department && await env.DB.prepare("SELECT 1 FROM profiles WHERE lower(email)=? AND role='staff'").bind(member).first()) {
+      return bad('Staff accounts cannot join a department. Use a separate Google account.',409);
+    }
+    if (body.department) await env.DB.prepare('INSERT INTO department_members VALUES (?,?) ON CONFLICT(email) DO UPDATE SET department=excluded.department').bind(member,body.department).run();
+    else await env.DB.prepare('DELETE FROM department_members WHERE email=?').bind(member).run();
+    return response({ok:true});
+  }
+  if (path === '/api/department-inbox' && request.method === 'GET') {
+    if (!membership) return bad('Department access required.',403);
+    const requested = new URL(request.url).searchParams.get('department') ?? departments[0];
+    const team = membership.department === '*' ? requested : membership.department;
+    if (!departments.includes(team)) return bad('Choose a valid department.');
+    const category = categories.find(value => department[value] === team)!;
+    const {results} = await env.DB.prepare(
+      "SELECT * FROM reports WHERE json_extract(document,'$.department')=? AND json_extract(document,'$.category')=? AND json_extract(document,'$.departmentWork') IS NOT NULL ORDER BY created_at DESC"
+    ).bind(team,category).all<Row>();
+    return response({department:team,allDepartments:membership.department === '*',cases:results.map(row => {
+      const issue = fromRow(row);
+      return {...residentCase(issue),departmentWork:issue.departmentWork};
+    })});
+  }
+  const workId = path.match(/^\/api\/department-work\/([a-f0-9-]+)$/)?.[1];
+  if (workId && photoId.test(workId) && request.method === 'POST') {
+    if (!staff && !membership) return bad('Department access required.',403);
+    const body = await parse(request);
+    const row = await env.DB.prepare('SELECT * FROM reports WHERE id=?').bind(workId).first<Row>();
+    if (!row) return bad('Case not found.',404);
+    const issue = fromRow(row);
+    const staffChannel = staff && body.channel === 'staff';
+    if (!staffChannel && (!membership || department[issue.category] !== issue.department || (membership.department !== '*' && membership.department !== issue.department))) return bad('Case not found.',404);
+    if (body.version !== row.version) return bad('The case changed. Refresh and try again.',409);
+    if (issue.status === 'Resolved') return bad('This case is closed.',409);
+    if (!bounded(body.note,500)) return bad('Enter a note of up to 500 characters.');
+    const work = issue.departmentWork;
+    if (body.action === 'assign' && department[issue.category] !== issue.department) return bad('The category does not match this department. Choose the matching team before assigning.',409);
+    if (body.action === 'assign' && staffChannel && !work && ['Submitted','Reopened','Assigned'].includes(issue.status)) {
+      issue.status = 'Assigned';
+      issue.departmentWork = {stage:'New',messages:[]};
+      issue.timeline.push({date:now(),message:`Assigned in CIVICORE to ${issue.department}`});
+    } else if (!work) return bad('The case has not been assigned.',409);
+    else if (body.action === 'return' && staffChannel && work.stage === 'For review') {
+      work.stage = 'In progress';
+      delete work.photo;
+    } else if (body.action === 'submit' && !staffChannel && work.stage !== 'For review') {
+      if (typeof body.photo !== 'string' || !await hasPhoto(body.photo,owner,env)) return bad('Upload a completion photo.');
+      const key = body.photo.slice('/api/photos/'.length);
+      const photo = await getPhoto(`${owner}/${key}`,env);
+      if (!photo) return bad('Upload a completion photo.');
+      await putPhoto(`${row.owner}/${key}`,await new Response(photo).arrayBuffer(),env);
+      work.photo = body.photo;
+      work.stage = 'For review';
+    } else if (body.action === 'acknowledge' && !staffChannel && work.stage === 'New') work.stage = 'In progress';
+    else if (body.action !== 'message') return bad('Action unavailable.',409);
+    const next = issue.departmentWork!;
+    if (next.messages.length >= 200) return bad('This case has reached its message limit.',409);
+    next.messages.push({by:staffChannel ? 'Staff' : 'Department',text:body.note.trim(),date:now()});
+    const saved = await env.DB.prepare('UPDATE reports SET document=?,version=version+1 WHERE id=? AND version=?')
+      .bind(JSON.stringify(issue),workId,row.version).run();
+    return saved.meta.changes ? response({ok:true}) : bad('The case changed. Refresh and try again.',409);
+  }
+  if (path === '/api/profile' && request.method === 'GET') return response({profile:profile && {...profile,demoBadges,team:membership?.department},email});
   if (path === '/api/profile' && request.method === 'POST') {
     const body = await parse(request);
     if (!bounded(body.name,100)) return bad('Enter your name.');
     let role = profile?.role ?? 'resident';
     if (body.invite) {
+      if (membership) return bad('Department accounts cannot activate staff access. Use a separate Google account.',409);
       if (!bounded(body.invite,160)) return bad('This staff invite could not be verified.',403);
       const invite = body.invite.trim();
       const demoOwnerEmail = env.DEMO_STAFF_OWNER_EMAIL?.toLowerCase();
@@ -176,8 +282,12 @@ async function api(request: Request, env: Env, path: string) {
       role = 'staff';
     }
     const name = body.name.trim();
-    await env.DB.prepare("INSERT INTO profiles (id,name,email,role) VALUES (?,?,NULLIF(?,''),?) ON CONFLICT (id) DO UPDATE SET name=excluded.name,email=COALESCE(excluded.email,profiles.email),role=CASE WHEN excluded.role='staff' THEN 'staff' ELSE profiles.role END").bind(owner,name,email ?? '',role).run();
-    return response({name,email:email ?? profile?.email ?? null,role});
+    const visibility = body.contributorVisibility;
+    if (visibility !== undefined && visibility !== 'anonymous' && visibility !== 'named') {
+      return bad('Choose how your name appears in public rankings.');
+    }
+    await env.DB.prepare("INSERT INTO profiles (id,name,email,role,contributor_visibility) VALUES (?,?,NULLIF(?,''),?,NULLIF(?,'')) ON CONFLICT (id) DO UPDATE SET name=excluded.name,email=COALESCE(excluded.email,profiles.email),role=CASE WHEN excluded.role='staff' THEN 'staff' ELSE profiles.role END,contributor_visibility=COALESCE(excluded.contributor_visibility,profiles.contributor_visibility)").bind(owner,name,email ?? '',role,visibility ?? '').run();
+    return response({name,email:email ?? profile?.email ?? null,role,demoBadges,team:membership?.department,contributorVisibility:visibility ?? profile?.contributorVisibility ?? null});
   }
   if (path === '/api/staff/reports' && request.method === 'GET') {
     if (!staff) return bad('Staff access required.',403);
@@ -230,8 +340,14 @@ async function api(request: Request, env: Env, path: string) {
     const key = path.slice('/api/photos/'.length);
     if (!photoId.test(key)) return bad('Photo not found.',404);
     let image = await getPhoto(`${owner}/${key}`,env);
-    if (!image && staff) {
-      const report = await env.DB.prepare("SELECT owner FROM reports WHERE json_extract(document,'$.photo')=? OR json_extract(document,'$.repairPhoto')=? LIMIT 1").bind(path,path).first<{owner:string}>();
+    if (!image && (staff || membership)) {
+      const {results} = await env.DB.prepare("SELECT * FROM reports WHERE json_extract(document,'$.photo')=? OR json_extract(document,'$.repairPhoto')=? OR json_extract(document,'$.departmentWork.photo')=?").bind(path,path,path).all<Row>();
+      const report = results.find(row => {
+        if (staff) return true;
+        const issue = fromRow(row);
+        return issue.departmentWork && department[issue.category] === issue.department &&
+          (membership?.department === '*' || membership?.department === issue.department);
+      });
       if (report) image = await getPhoto(`${report.owner}/${key}`,env);
     }
     return image ? new Response(image,{headers:{'Content-Type':'image/jpeg','Cache-Control':'private, max-age=300','X-Content-Type-Options':'nosniff'}}) : bad('Photo not found.',404);
@@ -268,11 +384,13 @@ async function api(request: Request, env: Env, path: string) {
     const row = await env.DB.prepare('SELECT owner,id,created_at,version,document FROM reports WHERE id=?').bind(id).first<Row>();
     if (!row || (residentAction && row.owner !== owner)) return bad('Case not found.',404);
     if (body.version !== row.version) return bad('The case changed. Refresh and try again.',409);
-    if (body.type === 'resolve' && !await hasPhoto(body.value,owner,env)) return bad('Upload a completion photo first.');
+    const approvedPhoto = staff && typeof body.value === 'string' && fromRow(row).departmentWork?.photo === body.value;
+    if (body.type === 'resolve' && !approvedPhoto && !await hasPhoto(body.value,owner,env)) return bad('Upload a completion photo first.');
     const issue = fromRow(row);
+    if (body.type === 'reopen') delete issue.departmentWork;
     const message = transition(issue,body as Action);
     if (!message) return bad('That action is unavailable for this case.',409);
-    if (body.type === 'resolve' && row.owner !== owner && typeof body.value === 'string') {
+    if (body.type === 'resolve' && !approvedPhoto && row.owner !== owner && typeof body.value === 'string') {
       const key = body.value.slice('/api/photos/'.length);
       const photo = await getPhoto(`${owner}/${key}`,env);
       if (!photo) return bad('Upload a completion photo first.');
@@ -296,7 +414,10 @@ export default {
   async fetch(request: Request, env: Env) {
     const path = new URL(request.url).pathname;
     if (!path.startsWith('/api/')) return env.ASSETS.fetch(request);
-    try { return await api(request,env,path); }
+    try {
+      if (path === '/api/public-progress' && request.method === 'GET') return await publicProgress(env);
+      return await api(request,env,path);
+    }
     catch (error) {
       if (error instanceof SyntaxError || error instanceof Error && error.message.startsWith('Invalid report')) return bad('Invalid report request.');
       console.error('CIVICORE request failed', error instanceof Error ? error.message : 'Unknown error');

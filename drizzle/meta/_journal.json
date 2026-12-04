@@ -43,6 +43,20 @@
       "when": 1795975000000,
       "tag": "0005_report_photos",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1795980000000,
+      "tag": "0006_contributor_visibility",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1795985000000,
+      "tag": "0007_department_members",
+      "breakpoints": true
     }
   ]
 }

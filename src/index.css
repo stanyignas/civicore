@@ -669,3 +669,17 @@ svg { flex-shrink: 0; }
 @media(max-width:640px) {
   .app-account .account-shell { justify-items:center; padding-inline:16px; }
 }
+
+.progress-tabs { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:16px; }
+.progress-tabs [aria-pressed="true"] { background:var(--ink); color:var(--night-surface,#fff); }
+.progress-board { padding:20px; }
+.progress-board ol { list-style:decimal; padding-inline-start:24px; }
+.progress-board li { padding:12px 0; border-bottom:1px solid var(--line); }
+.progress-board li span { display:block; font-size:14px; }
+.civic-badge { display:flex; align-items:center; gap:10px; padding-block:8px; }
+.badge-mark { display:grid; place-items:center; width:38px; height:38px; flex:none; border-radius:12px; color:#302217; }
+.civic-badge small { display:block; }
+.civic-badge button { margin-left:auto; }
+.app-account .account-shell { align-content:safe center; pointer-events:auto; }
+.leaderboard-choice-hint { font-size:12px; margin-top:6px; }
+.app-account .account-shell { overflow-y:auto; }
